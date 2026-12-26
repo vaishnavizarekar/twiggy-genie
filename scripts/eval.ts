@@ -66,6 +66,28 @@ function parseLimitArg(): number {
   return 25;
 }
 
+function parseDelayMsArg(): number {
+  const idx = process.argv.indexOf("--delay-ms");
+  if (idx !== -1 && process.argv[idx + 1]) {
+    const n = Number(process.argv[idx + 1]);
+    if (Number.isFinite(n) && n >= 0) return Math.floor(n);
+  }
+  return 4000;
+}
+
+function parseRetriesArg(): number {
+  const idx = process.argv.indexOf("--retries");
+  if (idx !== -1 && process.argv[idx + 1]) {
+    const n = Number(process.argv[idx + 1]);
+    if (Number.isInteger(n) && n >= 0 && n <= 5) return n;
+  }
+  return 2;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function percentile(sorted: number[], p: number): number {
   if (sorted.length === 0) return 0;
   const idx = Math.min(
@@ -77,6 +99,8 @@ function percentile(sorted: number[], p: number): number {
 
 async function runEvaluation(): Promise<void> {
   const limit = parseLimitArg();
+  const delayMs = parseDelayMsArg();
+  const maxRetries = parseRetriesArg();
   const intentsPath = path.resolve(
     process.cwd(),
     "data",
@@ -90,11 +114,16 @@ async function runEvaluation(): Promise<void> {
   const db = await getDb();
   const createdUserIds: string[] = [];
   const results: IntentEvalResult[] = [];
+  let consecutiveQuotaFailures = 0;
+  let stoppedEarlyReason: string | null = null;
 
-  console.log(`Running M6 evaluation on ${intents.length} intents...`);
+  console.log(
+    `Running M6 evaluation on ${intents.length} intents (delay=${delayMs}ms, retries=${maxRetries})...`
+  );
 
   try {
-    for (const intent of intents) {
+    for (let idx = 0; idx < intents.length; idx++) {
+      const intent = intents[idx]!;
       const profile = userProfileSchema.parse(intent.profile);
       const user = await createEvalUser(profile, db);
       createdUserIds.push(user.id);
@@ -106,9 +135,15 @@ async function runEvaluation(): Promise<void> {
           {
             message: intent.text,
             db,
-            retryOptions: { maxRetries: 1, timeoutMs: 25_000, baseDelayMs: 500 },
+            retryOptions: {
+              maxRetries,
+              timeoutMs: 25_000,
+              baseDelayMs: 2000,
+              maxRetryDelayMs: 65_000,
+            },
           }
         );
+        consecutiveQuotaFailures = 0;
 
         const latencyMs = Date.now() - started;
         const violations: string[] = [];
@@ -219,7 +254,22 @@ async function runEvaluation(): Promise<void> {
             constraint_violations: [],
             notes: [`${error.code}: ${error.message}`],
           });
+
+          if (error.code === "GEMINI_QUOTA_EXHAUSTED") {
+            stoppedEarlyReason =
+              "Stopped early: Gemini API daily quota is exhausted.";
+            break;
+          }
+          if (error.code === "GEMINI_RATE_LIMITED") {
+            consecutiveQuotaFailures += 1;
+            if (consecutiveQuotaFailures >= 3) {
+              stoppedEarlyReason =
+                "Stopped early: 3 consecutive intents hit GEMINI_RATE_LIMITED (429) after retries.";
+              break;
+            }
+          }
         } else {
+          consecutiveQuotaFailures = 0;
           const msg = error instanceof Error ? error.message : String(error);
           results.push({
             id: intent.id,
@@ -233,6 +283,10 @@ async function runEvaluation(): Promise<void> {
             notes: [],
           });
         }
+      }
+
+      if (delayMs > 0 && idx < intents.length - 1) {
+        await sleep(delayMs);
       }
     }
   } finally {
@@ -299,6 +353,7 @@ async function runEvaluation(): Promise<void> {
     passed,
     failed,
     api_unavailable: apiUnavailable,
+    stopped_early_reason: stoppedEarlyReason,
     constraint_violations: totalViolations,
     avg_tool_calls: Number(avgToolCalls.toFixed(2)),
     avg_latency_ms: Math.round(avgLatencyMs),

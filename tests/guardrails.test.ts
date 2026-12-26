@@ -4,6 +4,7 @@ import { CommerceError } from "../src/lib/errors";
 import {
   assertRestaurantOpen,
   assertSafeDeliveryAddress,
+  assertWithinUserBudget,
   calculateEtaMinutes,
   calculateTravelMinutes,
   computeCartSnapshotHash,
@@ -184,4 +185,16 @@ test("ETA, confirmation hashing, high-value threshold, and cancellation lifecycl
   assert.equal(isOrderCancellableStatus("OUT_FOR_DELIVERY"), false);
   assert.equal(isOrderCancellableStatus("DELIVERED"), false);
   assert.equal(isOrderCancellableStatus("CANCELLED"), false);
+});
+
+test("assertWithinUserBudget allows exact budget and rejects one rupee above", () => {
+  assert.doesNotThrow(() => assertWithinUserBudget(500, 500, "Cart"));
+  assert.doesNotThrow(() => assertWithinUserBudget(500, null, "Cart"));
+  assert.throws(
+    () => assertWithinUserBudget(501, 500, "Cart"),
+    (err: unknown) =>
+      err instanceof CommerceError &&
+      err.status === 422 &&
+      err.code === "BUDGET_EXCEEDED"
+  );
 });

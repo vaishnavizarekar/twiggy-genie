@@ -77,7 +77,7 @@ const geminiEnvSchema = z.object({
       (value) => value !== "your-gemini-api-key-here",
       "GEMINI_API_KEY must be replaced with a real API key."
     ),
-  GEMINI_MODEL: z.string().trim().min(1).default("gemini-2.5-flash"),
+  GEMINI_MODEL: z.string().trim().min(1).default("gemini-3.5-flash-lite"),
 });
 
 export type GeminiEnv = z.infer<typeof geminiEnvSchema>;

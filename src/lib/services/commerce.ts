@@ -18,6 +18,7 @@ import { CommerceError } from "../errors";
 import {
   assertRestaurantOpen,
   assertSafeDeliveryAddress,
+  assertWithinUserBudget,
   calculateDistanceKm,
   calculateEtaMinutes,
   calculateTravelMinutes,
@@ -479,11 +480,12 @@ export async function addToCart(
     });
   }
 
-  // Recompute subtotal server-side
+  // Recompute subtotal server-side and enforce budget BEFORE mutating cart
   const subtotalInr = baseItems.reduce(
     (sum, item) => sum + item.line_total_inr,
     0
   );
+  assertWithinUserBudget(subtotalInr, user.profile.budget, "Cart");
 
   let cartId: string;
   let newVersion: number;
@@ -528,11 +530,6 @@ export async function addToCart(
   );
 
   const warnings: string[] = [];
-  if (user.profile.budget !== null && subtotalInr > user.profile.budget) {
-    warnings.push(
-      `Cart subtotal ₹${subtotalInr} exceeds your profile budget of ₹${user.profile.budget}.`
-    );
-  }
   if (requiresHighValueConfirmation(subtotalInr)) {
     warnings.push(
       `Cart subtotal ₹${subtotalInr} exceeds ₹2,000 and will require a second explicit confirmation before ordering.`
@@ -729,6 +726,9 @@ export async function previewOrder(
       line_total_inr: lineTotal,
     };
   });
+
+  // Revalidate budget on server-computed total before issuing confirmation
+  assertWithinUserBudget(totalAmountInr, user.profile.budget, "Order");
 
   const travelMinutes = calculateTravelMinutes(
     restaurant.lat,
@@ -952,12 +952,18 @@ export async function placeOrder(
     };
   });
 
+  // Revalidate budget on server-computed total before consuming confirmation or creating order
+  assertWithinUserBudget(totalAmountInr, user.profile.budget, "Order");
+
   const resolvedAddress: Address =
     cart.delivery_address ??
     user.default_address ??
     getDefaultAddressForCity(user.profile.city);
 
   assertSafeDeliveryAddress(resolvedAddress);
+
+  // Revalidate budget on server-computed total before consuming confirmation or creating order
+  assertWithinUserBudget(totalAmountInr, user.profile.budget, "Order");
 
   const currentSnapshotHash = computeCartSnapshotHash({
     userId: user._id,
@@ -987,6 +993,9 @@ export async function placeOrder(
       `Order total ₹${totalAmountInr} exceeds ₹2,000. Explicit second confirmation (confirm_high_value: true) is required.`
     );
   }
+
+  // Revalidate budget on server-computed total before issuing confirmation
+  assertWithinUserBudget(totalAmountInr, user.profile.budget, "Order");
 
   const travelMinutes = calculateTravelMinutes(
     restaurant.lat,
@@ -1302,6 +1311,9 @@ export async function updateCartItemQuantity(
   }
 
   const subtotalInr = nextItems.reduce((s, i) => s + i.line_total_inr, 0);
+  if (quantity > 0) {
+    assertWithinUserBudget(subtotalInr, user.profile.budget, "Cart");
+  }
   const nextRestaurantId = nextItems.length > 0 ? cart.restaurant_id : null;
   const nextVersion = cart.version + 1;
 

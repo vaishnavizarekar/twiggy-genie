@@ -4,7 +4,9 @@ import type { Db } from "mongodb";
 import { POST as chatPost } from "../src/app/api/chat/route";
 import {
   GeminiServiceError,
+  extractRetryAfterMs,
   generateWithRetry,
+  isDailyQuotaExhausted,
   isExplicitAffirmativeConfirmation,
   runAgentTurn,
   type GeminiClient,
@@ -491,6 +493,45 @@ test("generateWithRetry retries transient 503 and fails cleanly on persistent 42
     (err: unknown) =>
       err instanceof GeminiServiceError && err.code === "GEMINI_RATE_LIMITED"
   );
+
+  // Retry-After / retryDelay parsing and daily quota short-circuit
+  assert.equal(
+    extractRetryAfterMs(new Error('{"retryDelay":"12s"}')),
+    12000
+  );
+  assert.equal(
+    extractRetryAfterMs({ headers: new Headers({ "retry-after": "3" }) }),
+    3000
+  );
+  assert.equal(
+    isDailyQuotaExhausted(
+      new Error("Quota exceeded for GenerateRequestsPerDayPerProjectPerModel-FreeTier")
+    ),
+    true
+  );
+
+  let dailyAttempts = 0;
+  const dailyExhaustedClient: GeminiClient = {
+    async generate() {
+      dailyAttempts += 1;
+      const err = new Error(
+        "429 GenerateRequestsPerDayPerProjectPerModel-FreeTier"
+      ) as Error & { status?: number };
+      err.status = 429;
+      throw err;
+    },
+  };
+  await assert.rejects(
+    () =>
+      generateWithRetry(
+        dailyExhaustedClient,
+        { systemInstruction: "test", contents: [] },
+        { maxRetries: 3, baseDelayMs: 5, timeoutMs: 1000 }
+      ),
+    (err: unknown) =>
+      err instanceof GeminiServiceError && err.code === "GEMINI_QUOTA_EXHAUSTED"
+  );
+  assert.equal(dailyAttempts, 1);
 });
 
 test("missing GEMINI_API_KEY fails with GEMINI_NOT_CONFIGURED (503) without creating orphan conversations", async () => {
@@ -575,4 +616,193 @@ test("orchestrator passes multi-turn conversation history to Gemini on subsequen
   assert.deepEqual(seenContentsLengths, [1, 3]);
   assert.equal(sawFirstTurnInHistory, true);
   assert.equal(t2.reply, "Here are spicy veg options.");
+});
+
+test("regression: Butter Chicken (Special) 1 item + 'yes' blocks redundant preview/add_to_cart, places 1 order, and repeated 'yes' creates no duplicate", async () => {
+  const { db, getCol } = await createTestDb();
+  const user = buildEvalUserDocument({
+    diet: "nonveg",
+    allergens: [],
+    city: "Pune",
+    budget: 2000,
+  });
+  await getCol(COLLECTION_NAMES.users).insertOne(user as unknown as Doc);
+
+  // Turn 1: Add 1x Butter Chicken (Special) (D0416, ₹286) and preview_order
+  const t1 = await runAgentTurn(
+    { userId: user._id, role: "eval" },
+    {
+      message: "add 1 Butter Chicken (Special) and preview",
+      db,
+      geminiClient: scriptedGemini([
+        () => ({
+          text: "",
+          functionCalls: [
+            { name: "add_to_cart", args: { dish_id: "D0416", quantity: 1 } },
+          ],
+          usage: { prompt_tokens: 10, candidates_tokens: 5, total_tokens: 15 },
+        }),
+        () => ({
+          text: "",
+          functionCalls: [{ name: "preview_order", args: {} }],
+          usage: { prompt_tokens: 10, candidates_tokens: 5, total_tokens: 15 },
+        }),
+        () => ({
+          text: "Preview: 1x Butter Chicken (Special) ₹286. Reply yes to confirm.",
+          functionCalls: [],
+          usage: { prompt_tokens: 10, candidates_tokens: 5, total_tokens: 15 },
+        }),
+      ]),
+    }
+  );
+  assert.equal(t1.pending_confirmation?.total_amount_inr, 286);
+
+  // Turn 2: User replies "yes". Even if Gemini tries redundant add_to_cart + preview_order before place_order,
+  // orchestrator blocks both and places exactly 1 order for 1x Butter Chicken (Special) (₹286).
+  const t2 = await runAgentTurn(
+    { userId: user._id, role: "eval" },
+    {
+      conversationId: t1.conversation_id,
+      message: "yes",
+      db,
+      geminiClient: scriptedGemini([
+        () => ({
+          text: "",
+          functionCalls: [
+            { name: "add_to_cart", args: { dish_id: "D0416", quantity: 1 } },
+            { name: "preview_order", args: {} },
+          ],
+          usage: { prompt_tokens: 10, candidates_tokens: 5, total_tokens: 15 },
+        }),
+        () => ({
+          text: "",
+          functionCalls: [
+            {
+              name: "place_order",
+              args: { confirmation_id: "USE_PENDING_CONFIRMATION" },
+            },
+          ],
+          usage: { prompt_tokens: 10, candidates_tokens: 5, total_tokens: 15 },
+        }),
+        () => ({
+          text: "Order placed for 1x Butter Chicken (Special) ₹286.",
+          functionCalls: [],
+          usage: { prompt_tokens: 10, candidates_tokens: 5, total_tokens: 15 },
+        }),
+      ]),
+    }
+  );
+
+  assert.equal(t2.traces[0]?.error_code, "CART_MUTATION_NOT_REQUESTED");
+  assert.equal(t2.traces[1]?.error_code, "CONFIRMATION_ALREADY_ACTIVE");
+  assert.equal(t2.traces[2]?.tool, "place_order");
+  assert.equal(t2.traces[2]?.ok, true);
+  assert.equal(t2.pending_confirmation, null);
+
+  const orders = getCol(COLLECTION_NAMES.orders).docs;
+  assert.equal(orders.length, 1);
+  assert.equal(orders[0]?.total_amount_inr, 286);
+  assert.equal((orders[0]?.items as Array<{ quantity: number }>)[0]?.quantity, 1);
+
+  // Turn 3: Repeated "yes" cannot create a second order even if Gemini calls place_order
+  const t3 = await runAgentTurn(
+    { userId: user._id, role: "eval" },
+    {
+      conversationId: t1.conversation_id,
+      message: "yes",
+      db,
+      geminiClient: scriptedGemini([
+        () => ({
+          text: "",
+          functionCalls: [
+            {
+              name: "place_order",
+              args: { confirmation_id: "USE_PENDING_CONFIRMATION" },
+            },
+          ],
+          usage: { prompt_tokens: 10, candidates_tokens: 5, total_tokens: 15 },
+        }),
+        () => ({
+          text: "Your order was already placed.",
+          functionCalls: [],
+          usage: { prompt_tokens: 10, candidates_tokens: 5, total_tokens: 15 },
+        }),
+      ]),
+    }
+  );
+  assert.equal(t3.traces[0]?.error_code, "CONFIRMATION_REQUIRED");
+  assert.equal(getCol(COLLECTION_NAMES.orders).docs.length, 1);
+});
+
+test("regression: external cart modification between preview and 'yes' invalidates pending confirmation", async () => {
+  const { db, getCol } = await createTestDb();
+  const user = buildEvalUserDocument({
+    diet: "nonveg",
+    allergens: [],
+    city: "Pune",
+    budget: 2000,
+  });
+  await getCol(COLLECTION_NAMES.users).insertOne(user as unknown as Doc);
+
+  const t1 = await runAgentTurn(
+    { userId: user._id, role: "eval" },
+    {
+      message: "add 1 Butter Chicken (Special) and preview",
+      db,
+      geminiClient: scriptedGemini([
+        () => ({
+          text: "",
+          functionCalls: [
+            { name: "add_to_cart", args: { dish_id: "D0416", quantity: 1 } },
+          ],
+          usage: { prompt_tokens: 10, candidates_tokens: 5, total_tokens: 15 },
+        }),
+        () => ({
+          text: "",
+          functionCalls: [{ name: "preview_order", args: {} }],
+          usage: { prompt_tokens: 10, candidates_tokens: 5, total_tokens: 15 },
+        }),
+        () => ({
+          text: "Preview ready.",
+          functionCalls: [],
+          usage: { prompt_tokens: 10, candidates_tokens: 5, total_tokens: 15 },
+        }),
+      ]),
+    }
+  );
+
+  // Simulate external cart modification (bumping cart version)
+  await getCol(COLLECTION_NAMES.carts).updateOne(
+    { user_id: user._id },
+    { $inc: { version: 1 } }
+  );
+
+  const t2 = await runAgentTurn(
+    { userId: user._id, role: "eval" },
+    {
+      conversationId: t1.conversation_id,
+      message: "yes",
+      db,
+      geminiClient: scriptedGemini([
+        () => ({
+          text: "",
+          functionCalls: [
+            {
+              name: "place_order",
+              args: { confirmation_id: "USE_PENDING_CONFIRMATION" },
+            },
+          ],
+          usage: { prompt_tokens: 10, candidates_tokens: 5, total_tokens: 15 },
+        }),
+        () => ({
+          text: "Cart changed, please preview again.",
+          functionCalls: [],
+          usage: { prompt_tokens: 10, candidates_tokens: 5, total_tokens: 15 },
+        }),
+      ]),
+    }
+  );
+
+  assert.equal(t2.traces[0]?.error_code, "CONFIRMATION_REQUIRED");
+  assert.equal(getCol(COLLECTION_NAMES.orders).docs.length, 0);
 });

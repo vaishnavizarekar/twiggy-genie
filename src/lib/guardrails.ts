@@ -147,6 +147,27 @@ export function assertRestaurantOpen(
   }
 }
 
+/**
+ * Enforces the user's configured per-order budget (when set) on server-computed totals.
+ */
+export function assertWithinUserBudget(
+  totalAmountInr: number,
+  budgetInr: number | null | undefined,
+  contextLabel: "Cart" | "Order" = "Cart"
+): void {
+  if (typeof budgetInr === "number" && totalAmountInr > budgetInr) {
+    throw new CommerceError(
+      422,
+      "BUDGET_EXCEEDED",
+      `${contextLabel} total ₹${totalAmountInr} exceeds your profile budget of ₹${budgetInr}.`,
+      {
+        total_amount_inr: totalAmountInr,
+        budget_inr: budgetInr,
+      }
+    );
+  }
+}
+
 /** Haversine distance in kilometers between two lat/lng coordinates. */
 export function calculateDistanceKm(
   lat1: number,

@@ -61,7 +61,7 @@ test(
               diet: "veg",
               allergens: ["peanut"],
               city: "Bengaluru",
-              budget: 500,
+              budget: 800,
             },
           }),
         })
@@ -82,7 +82,7 @@ test(
               diet: "nonveg",
               allergens: [],
               city: "Bengaluru",
-              budget: 1000,
+              budget: 3000,
             },
           }),
         })

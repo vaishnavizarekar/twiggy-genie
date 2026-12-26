@@ -110,7 +110,9 @@ export function ChatAssistant({
               trace.ok &&
               (trace.tool === "add_to_cart" ||
                 trace.tool === "place_order" ||
-                trace.tool === "cancel_order")
+                trace.tool === "cancel_order" ||
+                trace.tool === "commerce_clear_cart" ||
+                trace.tool === "commerce_update_cart")
             ) {
               shouldRefreshCommerce = true;
             }

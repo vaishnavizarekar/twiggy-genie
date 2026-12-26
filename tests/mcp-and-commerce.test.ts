@@ -198,7 +198,7 @@ test("MCP server exposes the exact 8 required tools", async () => {
     diet: "veg",
     allergens: ["peanut"],
     city: "Bengaluru",
-    budget: 500,
+    budget: 800,
   });
   await getCol(COLLECTION_NAMES.users).insertOne(alice as unknown as Doc);
 
@@ -228,13 +228,13 @@ test("MCP tools enforce closed restaurants, allergens, diet, confirmation bindin
     diet: "veg",
     allergens: ["peanut"],
     city: "Bengaluru",
-    budget: 500,
+    budget: 800,
   });
   const bob = buildEvalUserDocument({
     diet: "nonveg",
     allergens: [],
     city: "Bengaluru",
-    budget: 1000,
+    budget: 3000,
   });
   await getCol(COLLECTION_NAMES.users).insertOne(alice as unknown as Doc);
   await getCol(COLLECTION_NAMES.users).insertOne(bob as unknown as Doc);
@@ -468,5 +468,99 @@ test("MCP tools enforce closed restaurants, allergens, diet, confirmation bindin
   } finally {
     await aliceConn.close();
     await bobConn.close();
+  }
+});
+
+test("Budget enforcement: exact budget succeeds, ₹1 over rejects without mutating cart, and preview/placeOrder revalidate", async () => {
+  const { db, getCol } = await createTestDbWithDataset();
+  // D0001 Mysore Masala Dosa costs ₹343
+  const exactUser = buildEvalUserDocument({
+    diet: "veg",
+    allergens: [],
+    city: "Bengaluru",
+    budget: 343,
+  });
+  const overUser = buildEvalUserDocument({
+    diet: "veg",
+    allergens: [],
+    city: "Bengaluru",
+    budget: 342,
+  });
+  await getCol(COLLECTION_NAMES.users).insertOne(exactUser as unknown as Doc);
+  await getCol(COLLECTION_NAMES.users).insertOne(overUser as unknown as Doc);
+
+  const exactConn = await connectMcpClient(exactUser._id, "eval", db);
+  const overConn = await connectMcpClient(overUser._id, "eval", db);
+
+  try {
+    // 1. Exact budget (₹343 <= ₹343) succeeds
+    const exactAdd = parseToolResult(
+      await exactConn.client.callTool({
+        name: "add_to_cart",
+        arguments: { dish_id: "D0001", quantity: 1 },
+      })
+    );
+    assert.equal(exactAdd.subtotal_inr, 343);
+
+    // 2. Adding another item that exceeds budget (₹686 > ₹343) rejects and leaves cart unmutated
+    const pushOver = await exactConn.client.callTool({
+      name: "add_to_cart",
+      arguments: { dish_id: "D0001", quantity: 1 },
+    });
+    assert.equal(pushOver.isError, true);
+    assert.equal(
+      (parseToolResult(pushOver).error as Record<string, unknown>).code,
+      "BUDGET_EXCEEDED"
+    );
+    const cartAfterReject = parseToolResult(
+      await exactConn.client.callTool({ name: "view_cart", arguments: {} })
+    );
+    assert.equal(cartAfterReject.subtotal_inr, 343);
+    assert.equal((cartAfterReject.items as Array<unknown>).length, 1);
+
+    // 3. One rupee above budget on empty cart (₹343 > ₹342) rejects without creating cart
+    const oneOver = await overConn.client.callTool({
+      name: "add_to_cart",
+      arguments: { dish_id: "D0001", quantity: 1 },
+    });
+    assert.equal(oneOver.isError, true);
+    assert.equal(
+      (parseToolResult(oneOver).error as Record<string, unknown>).code,
+      "BUDGET_EXCEEDED"
+    );
+    const overCart = await getCol(COLLECTION_NAMES.carts).findOne({
+      user_id: overUser._id,
+    });
+    assert.equal(overCart, null);
+
+    // 4. Lowering user budget after preview causes place_order to reject with BUDGET_EXCEEDED
+    const previewOk = parseToolResult(
+      await exactConn.client.callTool({ name: "preview_order", arguments: {} })
+    );
+    await getCol(COLLECTION_NAMES.users).updateOne(
+      { _id: exactUser._id },
+      { $set: { profile: { ...exactUser.profile, budget: 300 } } }
+    );
+    const previewRevalidated = await exactConn.client.callTool({
+      name: "preview_order",
+      arguments: {},
+    });
+    assert.equal(previewRevalidated.isError, true);
+    assert.equal(
+      (parseToolResult(previewRevalidated).error as Record<string, unknown>).code,
+      "BUDGET_EXCEEDED"
+    );
+    const placeRevalidated = await exactConn.client.callTool({
+      name: "place_order",
+      arguments: { confirmation_id: previewOk.confirmation_id as string },
+    });
+    assert.equal(placeRevalidated.isError, true);
+    assert.equal(
+      (parseToolResult(placeRevalidated).error as Record<string, unknown>).code,
+      "BUDGET_EXCEEDED"
+    );
+  } finally {
+    await exactConn.close();
+    await overConn.close();
   }
 });
